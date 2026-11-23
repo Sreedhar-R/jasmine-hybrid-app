@@ -104,6 +104,17 @@ class OrderCreate(BaseModel):
     status: str = "pending"            # pending | confirmed | processing | delivered | cancelled
 
 
+# ── Cashfree ──────────────────────────────────────────────────────────────────
+
+class CashfreeOrderRequest(BaseModel):
+    amount: float
+    userId: Optional[str] = None
+    email: str
+    phone: str
+    name: Optional[str] = "Customer"
+    firestoreOrderId: Optional[str] = None   # Firestore order doc ID, for status update after payment
+
+
 # ── Notifications & Devices ───────────────────────────────────────────────────
 
 class PushTokenCreate(BaseModel):

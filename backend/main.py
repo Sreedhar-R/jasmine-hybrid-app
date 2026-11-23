@@ -549,8 +549,187 @@ def admin_list_orders(date: str = None):
     return orders
 
 
+# ── Cashfree ──────────────────────────────────────────────────────────────────
+import os, json, re
+from dotenv import load_dotenv
+load_dotenv()
+
+from cashfree_pg.api_client import Cashfree
+from cashfree_pg.models.create_order_request import CreateOrderRequest
+from cashfree_pg.models.customer_details import CustomerDetails
+from cashfree_pg.models.order_meta import OrderMeta
+from models import CashfreeOrderRequest
+from fastapi.responses import RedirectResponse
+
+_CF_APP_ID     = os.getenv("CASHFREE_APP_ID", "")
+_CF_SECRET     = os.getenv("CASHFREE_SECRET_KEY", "")
+_CF_ENV        = os.getenv("CASHFREE_ENV", "production")
+
+# Cashfree SDK v6: environment is passed to the constructor, not set as class attrs
+_CF_ENVIRONMENT = Cashfree.PRODUCTION if _CF_ENV == "production" else Cashfree.SANDBOX
+
+def _cf_client():
+    """Return a configured Cashfree client instance (v6 SDK)."""
+    return Cashfree(
+        XEnvironment=_CF_ENVIRONMENT,
+        XClientId=_CF_APP_ID,
+        XClientSecret=_CF_SECRET,
+    )
+
+
+@app.post("/cashfree/create-order")
+def cashfree_create_order(body: CashfreeOrderRequest):
+    """
+    Creates a Cashfree order and returns orderId + paymentSessionId.
+    The frontend uses paymentSessionId to open the Drop-In checkout.
+    """
+    import uuid as _cf_uuid
+    try:
+        merchant_order_id = f"JASMINE-CF-{_cf_uuid.uuid4().hex[:12].upper()}"
+
+        # Clean phone: Cashfree expects exactly 10 digits (no +91, no hyphens/spaces)
+        raw_phone = re.sub(r"\D", "", body.phone or "")
+        clean_phone = raw_phone[-10:] if len(raw_phone) >= 10 else raw_phone.rjust(10, "9")
+
+        # Clean customer_id: alphanumeric only, 3-50 chars
+        raw_cust_id = re.sub(r"[^a-zA-Z0-9]", "", body.userId or f"guest{_cf_uuid.uuid4().hex[:8]}")
+        clean_cust_id = raw_cust_id if len(raw_cust_id) >= 3 else f"usr{raw_cust_id}"
+        clean_cust_id = clean_cust_id[:50]
+
+        # Clean name: minimum 3 chars
+        clean_name = (body.name or "Customer").strip()
+        if len(clean_name) < 3:
+            clean_name = "Customer"
+        clean_name = clean_name[:100]
+
+        # Return URL — Cashfree redirects here after payment completes / fails
+        return_url = (
+            f"https://jasmine-backend-331312100274.us-central1.run.app"
+            f"/cashfree/callback?order_id={{order_id}}"
+            f"&firestore_order_id={body.firestoreOrderId or ''}"
+        )
+
+        customer = CustomerDetails(
+            customer_id=clean_cust_id,
+            customer_phone=clean_phone,
+            customer_email=(body.email or "customer@example.com").strip(),
+            customer_name=clean_name,
+        )
+        meta = OrderMeta(return_url=return_url)
+        req = CreateOrderRequest(
+            order_id=merchant_order_id,
+            order_amount=round(body.amount, 2),
+            order_currency="INR",
+            customer_details=customer,
+            order_meta=meta,
+        )
+
+        resp = _cf_client().PGCreateOrder(req)
+        data = resp.data
+        return {
+            "orderId": data.order_id,
+            "paymentSessionId": data.payment_session_id,
+        }
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=400, detail=f"Cashfree order creation failed: {str(e)}")
+
+
+def deduct_order_stock(order_id: str, order_data: dict = None) -> bool:
+    """
+    Deducts product stock for an order only once when payment/order succeeds.
+    Returns True if stock was deducted, False if already deducted or order not found.
+    """
+    if not order_data:
+        order_data = get_document("orders", order_id)
+    if not order_data:
+        return False
+
+    # Prevent double deduction
+    if order_data.get("stockDeducted"):
+        return False
+
+    items = order_data.get("items", [])
+    for item in items:
+        prod_id = item.get("productId") if isinstance(item, dict) else getattr(item, "productId", None)
+        qty = item.get("qty", 1) if isinstance(item, dict) else getattr(item, "qty", 1)
+        if prod_id:
+            product = get_document("products", prod_id)
+            if product is not None:
+                current_stock = product.get("stock")
+                if current_stock is not None:
+                    new_stock = max(0, int(current_stock) - int(qty))
+                    update_document("products", prod_id, {"stock": new_stock, "updatedAt": _now()})
+
+    update_document("orders", order_id, {"stockDeducted": True, "updatedAt": _now()})
+    return True
+
+
+@app.get("/cashfree/verify-order")
+def cashfree_verify_order(order_id: str, firestore_order_id: str = ""):
+    """
+    Verifies payment status with Cashfree and updates Firestore order.
+    Deducts stock ONLY when payment is confirmed as PAID.
+    Returns { status: "PAID" | "ACTIVE" | "EXPIRED", orderId }
+    """
+    try:
+        resp = _cf_client().PGFetchOrder(order_id)
+        data = resp.data
+        status = data.order_status  # "PAID" | "ACTIVE" | "EXPIRED"
+
+        target_id = firestore_order_id
+        if not target_id:
+            matching = query_documents("orders", "cashfreeOrderId", "==", order_id)
+            if matching:
+                target_id = matching[0].get("id")
+
+        if status == "PAID" and target_id:
+            update_document("orders", target_id, {
+                "status": "confirmed",
+                "paymentMethod": "cashfree",
+                "cashfreeOrderId": order_id,
+                "updatedAt": _now(),
+            })
+            # Deduct stock only now upon successful payment
+            deduct_order_stock(target_id)
+        elif status in ("EXPIRED", "FAILED", "TERMINATED", "CANCELLED") and target_id:
+            update_document("orders", target_id, {
+                "status": "failed",
+                "paymentMethod": "cashfree",
+                "cashfreeOrderId": order_id,
+                "updatedAt": _now(),
+            })
+
+        return {"status": status, "orderId": order_id}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Cashfree verification failed: {str(e)}")
+
+
+@app.get("/cashfree/callback")
+def cashfree_callback(order_id: str, firestore_order_id: str = ""):
+    """
+    Cashfree redirects to this URL after payment.
+    Verifies the order and redirects the user back to the frontend.
+    """
+    try:
+        result = cashfree_verify_order(order_id, firestore_order_id)
+        status = result["status"]
+    except Exception:
+        status = "UNKNOWN"
+
+    paid = status == "PAID"
+    # Redirect back to web app — works for Cloud Run and local dev
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:8081")
+    redirect = (
+        f"{frontend_url}?cashfree_order={order_id}"
+        f"&cashfree_firestore_id={firestore_order_id}"
+        f"&status={'success' if paid else 'failed'}"
+    )
+    return RedirectResponse(redirect)
+
+
 # ── Razorpay ─────────────────────────────────────────────────────────────────
-import os, json
 
 @app.post("/razorpay/create-order")
 def razorpay_create_order(body: dict):
@@ -800,14 +979,14 @@ def create_order(data: OrderCreate):
                 "createdAt": _now(),
             })
 
-    # ── Deduct stock for each item ─────────────────────────────────────────
-    for item in data.items:
-        product = get_document("products", item.productId)
-        if product is not None:
-            current_stock = product.get("stock")
-            if current_stock is not None:
-                new_stock = max(0, int(current_stock) - item.qty)
-                update_document("products", item.productId, {"stock": new_stock, "updatedAt": _now()})
+    # ── Deduct stock ONLY IF order is already confirmed (e.g. COD) ────────
+    if payload.get("status") == "confirmed":
+        deduct_order_stock(order_id, payload)
+        payload["stockDeducted"] = True
+    else:
+        # Pending payment: stock is NOT deducted until payment succeeds
+        payload["stockDeducted"] = False
+        update_document("orders", order_id, {"stockDeducted": False})
 
     return {"id": order_id, **payload}
 

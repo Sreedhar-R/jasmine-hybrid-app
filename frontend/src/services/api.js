@@ -38,6 +38,16 @@ async function apiFetch(path, options = {}) {
     }
 }
 
+export const createCashfreeOrder = (data) =>
+    apiFetch('/cashfree/create-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+    });
+
+export const verifyCashfreeOrder = (orderId, firestoreOrderId = '') =>
+    apiFetch(`/cashfree/verify-order?order_id=${encodeURIComponent(orderId)}&firestore_order_id=${encodeURIComponent(firestoreOrderId)}`);
+
 export const fetchBanners = () => apiFetch('/banners');
 export const fetchCategories = () => apiFetch('/categories');
 export const fetchProducts = () => apiFetch('/products');

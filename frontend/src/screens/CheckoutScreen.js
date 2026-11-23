@@ -9,6 +9,7 @@ import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import {
     fetchUserAddresses, createRazorpayOrder, placeOrder, createPhonePeOrder,
+    createCashfreeOrder, verifyCashfreeOrder,
 } from '../services/api';
 import { COLORS, SIZES } from '../constants/theme';
 import MapAddressPicker from '../components/MapAddressPicker';
@@ -156,9 +157,11 @@ const sumS = StyleSheet.create({
 
 // ── Payment method selector ───────────────────────────────────────────────────
 const PHONEPE_LOGO = require('../../assets/phonepe.png');
+const CASHFREE_LOGO = 'https://www.cashfree.com/images/cashfree-logo.svg';  // loaded via uri
 
 const PaymentSelector = ({ method, setMethod }) => {
     const options = [
+        { id: 'cashfree', label: 'Cashfree', icon: '💳', badge: 'Cards · UPI · Net Banking · Wallets' },
         { id: 'phonepe', label: 'PhonePe', logo: PHONEPE_LOGO, badge: 'UPI · Cards · Net Banking' },
         { id: 'cod',     label: 'Cash on Delivery', icon: '🏠', badge: null },
     ];
@@ -168,7 +171,10 @@ const PaymentSelector = ({ method, setMethod }) => {
             {options.map((o) => (
                 <TouchableOpacity
                     key={o.id}
-                    style={[payS.card, method === o.id && payS.cardSel]}
+                    style={[
+                        payS.card,
+                        method === o.id && (o.id === 'cashfree' ? payS.cardSelCF : payS.cardSel),
+                    ]}
                     onPress={() => setMethod(o.id)}
                     activeOpacity={0.8}
                 >
@@ -184,6 +190,11 @@ const PaymentSelector = ({ method, setMethod }) => {
                         <Text style={payS.label}>{o.label}</Text>
                         {o.badge && <Text style={payS.badge}>{o.badge}</Text>}
                     </View>
+                    {method === o.id && o.id === 'cashfree' && (
+                        <View style={payS.cfBadge}>
+                            <Text style={payS.cfTxt}>🔒 Secured</Text>
+                        </View>
+                    )}
                     {method === o.id && o.id === 'phonepe' && (
                         <View style={payS.securedBadge}>
                             <Text style={payS.securedTxt}>🔒 Secured</Text>
@@ -197,11 +208,14 @@ const PaymentSelector = ({ method, setMethod }) => {
 const payS = StyleSheet.create({
     card: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#D0D0D0', borderRadius: 8, padding: 14, marginBottom: 10 },
     cardSel: { borderColor: '#5A2D82', backgroundColor: '#F8F0FF' },
+    cardSelCF: { borderColor: '#1A73E8', backgroundColor: '#F0F7FF' },  // Cashfree blue
     label: { fontSize: 15, color: COLORS.black, fontWeight: '600' },
     badge: { fontSize: 11, color: COLORS.gray, marginTop: 2 },
     logoImg: { width: 36, height: 36, borderRadius: 8, marginRight: 10 },
     securedBadge: { backgroundColor: '#E8FFE8', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, borderWidth: 1, borderColor: '#86EFAC' },
     securedTxt: { fontSize: 11, color: '#15803D', fontWeight: '700' },
+    cfBadge: { backgroundColor: '#E8F4FF', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, borderWidth: 1, borderColor: '#93C5FD' },
+    cfTxt: { fontSize: 11, color: '#1A73E8', fontWeight: '700' },
 });
 
 // ── Main Checkout Screen ──────────────────────────────────────────────────────
@@ -237,7 +251,7 @@ const CheckoutScreen = ({ navigation }) => {
     const [errors, setErrors] = useState({});
 
     /* ─── Payment ─── */
-    const [payMethod, setPayMethod] = useState('phonepe');
+    const [payMethod, setPayMethod] = useState('cashfree');
 
     /* ─── Discount ─── */
     const [discountCode, setDiscountCode] = useState('');
@@ -356,6 +370,112 @@ const CheckoutScreen = ({ navigation }) => {
         try {
             const addrSnap = buildAddressSnap();
             const total = subtotal - discount + SHIPPING_FEE;
+
+            // ── Cashfree Drop-In checkout (Web) ───────────────────────────
+            if (payMethod === 'cashfree') {
+                // 1. Build cart image helper
+                const mapItems = (i) => {
+                    const img = i.image ||
+                        i.productImage ||
+                        (Array.isArray(i.images) && i.images.length > 0 ? i.images[0] : null) ||
+                        i.thumbnail || i.thumb || null;
+                    return {
+                        productId: i.id,
+                        name: i.name,
+                        image: typeof img === 'string' ? img : (Array.isArray(img) ? img[0] : null),
+                        unit: i.unit ?? null,
+                        price: i.price,
+                        qty: i.qty,
+                    };
+                };
+
+                // 2. Create a pending Firestore order first
+                const orderPayload = {
+                    userId: user?.id ?? null,
+                    email: form.email,
+                    items: items.map(mapItems),
+                    address: addrSnap,
+                    paymentMethod: 'cashfree',
+                    discountCode: discountCode || null,
+                    discountAmount: discount,
+                    subtotal,
+                    shippingAmount: SHIPPING_FEE,
+                    total,
+                    status: 'pending_payment',
+                    bookingFor: bookingFor ?? null,
+                };
+                const created = await placeOrder(orderPayload);
+
+                // 3. Create Cashfree order on backend → get paymentSessionId
+                const cfResp = await createCashfreeOrder({
+                    amount: total,
+                    userId: user?.id ?? null,
+                    email: form.email,
+                    phone: form.phone || addrSnap.phone,
+                    name: `${form.firstName} ${form.lastName}`.trim() || 'Customer',
+                    firestoreOrderId: created.id,
+                });
+
+                if (!cfResp.paymentSessionId) {
+                    throw new Error('Could not create Cashfree payment session. Please try again.');
+                }
+
+                // 4. Load Cashfree JS SDK and open Drop-In modal (Web)
+                if (Platform.OS === 'web') {
+                    const loadSDK = () => new Promise((resolve, reject) => {
+                        if (window.Cashfree) return resolve(window.Cashfree);
+                        const s = document.createElement('script');
+                        s.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
+                        s.onload = () => resolve(window.Cashfree);
+                        s.onerror = () => reject(new Error('Failed to load Cashfree SDK'));
+                        document.head.appendChild(s);
+                    });
+
+                    const CashfreeSDK = await loadSDK();
+                    let cashfree;
+                    try {
+                        cashfree = typeof CashfreeSDK === 'function' ? CashfreeSDK({ mode: 'production' }) : new window.Cashfree({ mode: 'production' });
+                    } catch (_) {
+                        cashfree = new CashfreeSDK({ mode: 'production' });
+                    }
+
+                    setPlacing(false); // release button while modal is open
+
+                    cashfree.checkout({
+                        paymentSessionId: cfResp.paymentSessionId,
+                        redirectTarget: '_modal',
+                    }).then(async () => {
+                        // 5. After modal closes, verify payment on backend
+                        try {
+                            const result = await verifyCashfreeOrder(cfResp.orderId, created.id);
+                            if (result.status === 'PAID') {
+                                clearCart();
+                                navigation.replace('OrderSuccess', { orderId: created.id, total });
+                            } else {
+                                Alert.alert(
+                                    'Payment Incomplete',
+                                    'Your payment was not completed. Please try again.',
+                                );
+                            }
+                        } catch (err) {
+                            Alert.alert(
+                                'Payment Status',
+                                err?.message || 'Could not verify payment status. Please try again.',
+                            );
+                        }
+                    }).catch((err) => {
+                        Alert.alert('Payment Error', err?.message ?? 'Something went wrong. Please try again.');
+                    });
+
+                    return; // Don't hit finally setPlacing(false) — already released above
+                } else {
+                    // Native fallback: open Cashfree payment page in browser
+                    const payUrl = `https://payments.cashfree.com/order/#${cfResp.paymentSessionId}`;
+                    clearCart();
+                    await Linking.openURL(payUrl);
+                    return;
+                }
+            }
 
             // ── PhonePe redirect flow ──────────────────────────────────────
             if (payMethod === 'phonepe') {
@@ -623,7 +743,12 @@ const CheckoutScreen = ({ navigation }) => {
 
             {/* ── Pay button ── */}
             <TouchableOpacity
-                style={[styles.payBtn, payMethod === 'phonepe' && styles.payBtnPhonePe, placing && styles.payBtnDisabled]}
+                style={[
+                    styles.payBtn,
+                    payMethod === 'cashfree' && styles.payBtnCashfree,
+                    payMethod === 'phonepe' && styles.payBtnPhonePe,
+                    placing && styles.payBtnDisabled,
+                ]}
                 onPress={handlePay}
                 disabled={placing}
             >
@@ -632,6 +757,8 @@ const CheckoutScreen = ({ navigation }) => {
                     : <Text style={styles.payTxt}>
                         {payMethod === 'cod'
                             ? '📦 Place Order (COD)'
+                            : payMethod === 'cashfree'
+                            ? '💳 Pay with Cashfree'
                             : '💜 Pay with PhonePe'}
                     </Text>
                 }
@@ -719,6 +846,7 @@ const styles = StyleSheet.create({
     shippingBox: { backgroundColor: '#F4F4F4', borderRadius: 8, padding: 16, borderWidth: 1, borderColor: '#E0E0E0' },
     shippingHint: { fontSize: 14, color: COLORS.gray, lineHeight: 20 },
     payBtn: { backgroundColor: GREEN, borderRadius: 8, paddingVertical: 18, alignItems: 'center', marginTop: 24 },
+    payBtnCashfree: { backgroundColor: '#1A73E8' },
     payBtnPhonePe: { backgroundColor: '#5A2D82' },
     payBtnDisabled: { opacity: 0.6 },
     payTxt: { color: '#FFF', fontWeight: '700', fontSize: 17 },
